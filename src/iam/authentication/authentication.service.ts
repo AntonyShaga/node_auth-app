@@ -1,0 +1,175 @@
+import { BadRequestException, ConflictException, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { HashingService } from '../hashing/hashing.service';
+import { SignUpDto } from './dto/sign-up.dto/sign-up.dto';
+import { Prisma, type User } from '../../../generated/prisma/client';
+import { SignInDto } from './dto/sign-in.dto/sign-in.dto';
+import { ConfigType } from '@nestjs/config';
+import jwtConfig from '../config/jwt.config';
+import { JwtService } from '@nestjs/jwt';
+import { ActiveUserData } from '../interfaces/active-user-data.interface';
+import { RefreshTokenDto } from './dto/refresh-token/refresh-token.dto';
+import {
+  InvalidatedRefreshTokenError,
+  RefreshTokenIdsStorage,
+} from './refresh-token-ids.storage/refresh-token-ids.storage';
+import { randomUUID } from 'node:crypto';
+import { Permission, PermissionType } from '../authorization/permission.type';
+import { OtpAuthenticationService } from './otp-authentication.service';
+
+@Injectable()
+export class AuthenticationService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly hashingService: HashingService,
+    private readonly jwtService: JwtService,
+    @Inject(jwtConfig.KEY)
+    private readonly jwtConfiguration: ConfigType<typeof jwtConfig>,
+    private readonly refreshTokenIdsStorage: RefreshTokenIdsStorage,
+    private readonly otpAuthService: OtpAuthenticationService,
+  ) {}
+
+  async signUp(signUpDto: SignUpDto) {
+    const email = signUpDto.email?.trim().toLowerCase();
+    const phone = signUpDto.phone?.trim();
+
+    if (!email && !phone) {
+      throw new BadRequestException('Email or phone is required');
+    }
+
+    const passwordHash = await this.hashingService.hash(signUpDto.password);
+
+    try {
+      return await this.prisma.user.create({
+        data: {
+          email,
+          phone,
+          passwordHash,
+        },
+        select: {
+          id: true,
+          email: true,
+          phone: true,
+          createdAt: true,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('Email or phone is already registered');
+      }
+
+      throw error;
+    }
+  }
+
+  async signIn(signInDto: SignInDto) {
+    const email = signInDto.email?.trim().toLowerCase();
+    const phone = signInDto.phone?.trim();
+
+    if (!email && !phone) {
+      throw new BadRequestException('Email or phone is required');
+    }
+
+    const user = email
+      ? await this.prisma.user.findUnique({
+          where: { email },
+        })
+      : await this.prisma.user.findUnique({
+          where: { phone },
+        });
+
+    if (!user || !user.passwordHash) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    const passwordMatches = await this.hashingService.compare(signInDto.password, user.passwordHash);
+
+    if (!passwordMatches) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    if (user.isTfaEnabled) {
+      if (!signInDto.tfaCode || !user.tfaSecret) {
+        throw new UnauthorizedException('Invalid 2FA code');
+      }
+
+      const isValid = await this.otpAuthService.verifyCode(signInDto.tfaCode, user.tfaSecret);
+
+      if (!isValid) {
+        throw new UnauthorizedException('Invalid 2FA code');
+      }
+    }
+
+    return this.generateTokens(user);
+  }
+
+  async generateTokens(user: User) {
+    const refreshTokenId = randomUUID();
+    const permissions = user.permissions.filter((permission): permission is PermissionType =>
+      Object.values(Permission).some((value) => value === permission),
+    );
+    const [accessToken, refreshToken] = await Promise.all([
+      this.signToken<Omit<ActiveUserData, 'sub'>>(user.id, this.jwtConfiguration.accessTokenTtl, {
+        email: user.email,
+        phone: user.phone,
+        role: user.role,
+        permissions,
+      }),
+      this.signToken(user.id, this.jwtConfiguration.refreshTokenTtl, {
+        refreshTokenId,
+      }),
+    ]);
+
+    await this.refreshTokenIdsStorage.insert(user.id, refreshTokenId);
+
+    return {
+      accessToken,
+      refreshToken,
+    };
+  }
+
+  async refreshTokens(refreshTokenDto: RefreshTokenDto) {
+    try {
+      const { sub, refreshTokenId } = await this.jwtService.verifyAsync<
+        Pick<ActiveUserData, 'sub'> & { refreshTokenId: string }
+      >(refreshTokenDto.refreshToken, {
+        secret: this.jwtConfiguration.secret,
+        audience: this.jwtConfiguration.audience,
+        issuer: this.jwtConfiguration.issuer,
+      });
+      const user = await this.prisma.user.findUniqueOrThrow({
+        where: { id: sub },
+      });
+
+      const isValid = await this.refreshTokenIdsStorage.validate(user.id, refreshTokenId);
+
+      if (isValid) {
+        await this.refreshTokenIdsStorage.invalidate(user.id);
+      } else {
+        throw new Error('Refresh token is invalid');
+      }
+
+      return this.generateTokens(user);
+    } catch (err) {
+      if (err instanceof InvalidatedRefreshTokenError) {
+        throw new UnauthorizedException('Access denied');
+      }
+      throw new UnauthorizedException();
+    }
+  }
+
+  private signToken<T>(userId: string, expiresIn: number, payload?: T) {
+    return this.jwtService.signAsync(
+      {
+        sub: userId,
+        ...payload,
+      },
+      {
+        audience: this.jwtConfiguration.audience,
+        issuer: this.jwtConfiguration.issuer,
+        secret: this.jwtConfiguration.secret,
+        expiresIn,
+      },
+    );
+  }
+}
