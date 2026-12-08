@@ -1,0 +1,48 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  email           String?   @unique @db.VarChar(320)
+  phone           String?   @unique @db.VarChar(20)
+  passwordHash    String?   @map("password_hash") @db.VarChar(255)
+  googleId        String?   @unique @map("google_id")
+  isTfaEnabled    Boolean   @default(false) @map("is_tfa_enabled")
+  tfaSecret       String?   @map("tfa_secret")
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  phoneVerifiedAt DateTime? @map("phone_verified_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  role        Role     @default(Regular)
+  permissions String[] @default([])
+  apiKeys     ApiKey[]
+
+  @@map("users")
+}
+
+enum Role {
+  Regular @map("regular")
+  Admin   @map("admin")
+}
+
+model ApiKey {
+  id      String @id @default(uuid()) @db.Uuid
+  keyHash String @map("key_hash") @db.VarChar(255)
+  userId  String @map("user_id") @db.Uuid
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("api_keys")
+}
